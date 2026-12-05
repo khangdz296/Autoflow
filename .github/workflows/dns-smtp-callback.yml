@@ -1,0 +1,143 @@
+name: DNS and SMTP callbacks
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: Thoi gian thu log (phut)
+        type: choice
+        options: ['1', '5', '10', '15']
+        default: '10'
+
+permissions: {}
+
+jobs:
+  callbacks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      DURATION_MINUTES: ${{ inputs.duration_minutes }}
+
+    steps:
+      - name: Install Interactsh client
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p callback-logs "$RUNNER_TEMP/interactsh"
+          cd "$RUNNER_TEMP/interactsh"
+          curl --fail --location --retry 3 --connect-timeout 15 --max-time 120 \
+            -o client.zip \
+            https://github.com/projectdiscovery/interactsh/releases/download/v1.4.1/interactsh-client_1.4.1_linux_amd64.zip
+          echo '1b7e2f1c2f61b36b8d3ce9857f0f338ad7dba47c32274465c77e868bcbc5eeeb  client.zip' | sha256sum --check
+          unzip -q client.zip
+          chmod +x interactsh-client
+          echo "$RUNNER_TEMP/interactsh" >> "$GITHUB_PATH"
+
+      - name: Collect callbacks - copy the domain from this step
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$DURATION_MINUTES" in
+            1|5|10|15) ;;
+            *) echo 'Unsupported duration'; exit 1 ;;
+          esac
+
+          # Do not save session credentials in the artifact.
+          interactsh-client -auth=false -duc -n 1 -pi 3 \
+            -json -o callback-logs/interactions.jsonl \
+            -ps -psf callback-logs/callback-domain.txt &
+          client_pid=$!
+
+          cleanup() {
+            if kill -0 "$client_pid" 2>/dev/null; then
+              kill -INT "$client_pid" 2>/dev/null || true
+              for attempt in {1..10}; do
+                kill -0 "$client_pid" 2>/dev/null || break
+                sleep 1
+              done
+              kill -KILL "$client_pid" 2>/dev/null || true
+            fi
+            wait "$client_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+
+          ready=false
+          for attempt in {1..120}; do
+            if ! kill -0 "$client_pid" 2>/dev/null; then
+              echo '::error::Interactsh exited before the callback domain was ready.'
+              exit 1
+            fi
+            if [[ -s callback-logs/callback-domain.txt ]]; then
+              ready=true
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$ready" != true ]]; then
+            echo '::error::No callback domain after 120 seconds. Retry the workflow.'
+            exit 1
+          fi
+
+          domain=$(head -n 1 callback-logs/callback-domain.txt | tr -d '\r\n')
+          echo "CALLBACK DOMAIN: $domain"
+          echo "DNS test: nslookup $domain"
+          echo "SMTP recipient for a test message: test@$domain"
+          echo "Collecting for $DURATION_MINUTES minutes from now."
+          {
+            echo '### DNS and SMTP callback session'
+            echo "Domain: \`$domain\`"
+            echo "DNS test: \`nslookup $domain\`"
+            echo "SMTP test recipient: \`test@$domain\`"
+            echo "Collection window: $DURATION_MINUTES minutes after domain creation."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # Allow one final polling interval after the requested collection window.
+          end=$((SECONDS + DURATION_MINUTES * 60 + 6))
+          while (( SECONDS < end )); do
+            if ! kill -0 "$client_pid" 2>/dev/null; then
+              echo '::error::Interactsh exited before the collection window ended.'
+              exit 1
+            fi
+            sleep 1
+          done
+          echo 'Collection complete. Saving artifacts.'
+
+      - name: Split DNS and SMTP logs and summarize
+        if: always()
+        shell: python
+        run: |
+          import json
+          import os
+          from pathlib import Path
+
+          folder = Path('callback-logs')
+          folder.mkdir(exist_ok=True)
+          source = folder / 'interactions.jsonl'
+          counts = {'dns': 0, 'smtp': 0}
+          lines = source.read_text(encoding='utf-8').splitlines() if source.exists() else []
+          with (folder / 'dns.jsonl').open('w', encoding='utf-8') as dns, \
+               (folder / 'smtp.jsonl').open('w', encoding='utf-8') as smtp:
+              outputs = {'dns': dns, 'smtp': smtp}
+              for line in lines:
+                  if not line.strip():
+                      continue
+                  event = json.loads(line)
+                  protocol = event.get('protocol', '').lower()
+                  if protocol in outputs:
+                      outputs[protocol].write(line + '\n')
+                      counts[protocol] += 1
+          print(f"Captured DNS: {counts['dns']}; SMTP: {counts['smtp']}")
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+              summary.write(f"\nCaptured DNS: **{counts['dns']}**; SMTP: **{counts['smtp']}**.\n")
+              summary.write('Download the callback-logs artifact for the full event data.\n')
+
+      - name: Upload callback logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: callback-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: callback-logs/
+          retention-days: 3
+          if-no-files-found: warn
